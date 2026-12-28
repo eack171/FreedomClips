@@ -12,10 +12,9 @@ Get **FreedomClips.exe** from the **[latest release](https://github.com/eack171/
 
 1. Put it in a folder you own, such as Documents, and double-click it. Windows may say "Windows protected your PC"
    because the app isn't code-signed: click **More info → Run anyway**.
-2. The first time, it downloads its video engine (about 50 MB, once).
-3. Launch a game. Recording starts by itself.
+2. Launch a game. Recording starts by itself.
 
-No internet on that PC? Download **FreedomClips-Windows.zip** instead, which has everything in it.
+It's one self-contained file of about 50 MB: nothing else to download or install.
 
 
 
@@ -73,18 +72,17 @@ All of them, and both clip lengths, can be changed in Settings.
 - Back up and restore your settings from a file.
 
 ## Privacy
-Recordings never leave your PC. The only thing Freedom Clips contacts is this GitHub page, for updates and the one-time engine
-download, and automatic checks can be turned off in Settings.
+Recordings never leave your PC. The only thing Freedom Clips contacts is this GitHub page, for updates, and automatic checks can be turned off in Settings.
 
 ## Where things are
 - Recordings: `Videos\Freedom Clips` (or your ClipRig folder if you had one)
 - Settings and log: `%APPDATA%\FreedomClips`
-- Video engine: `%LOCALAPPDATA%\FreedomClips\engine`
+- Video engine (unpacked from the .exe the first time it runs): `%LOCALAPPDATA%\FreedomClips\engine`
 
 Something not working? Settings → App → **Copy report**, and paste it into an [issue](https://github.com/eack171/FreedomClips/issues).
 
 ## Building it yourself
-On Linux with Go, gcc and `binutils-mingw-w64-x86-64`: `./build.sh`. The app looks for `ffmpeg.exe` and `clipnoise.dll` next to itself.
+On Linux with Go, gcc and `binutils-mingw-w64-x86-64`: `./build.sh`. It fetches FFmpeg once and packs it and the noise filter into the .exe.
 The noise filter's source is in `noise-filter/`; it builds against [DeepFilterNet](https://github.com/Rikorose/DeepFilterNet)'s `libDF`,
 checked out beside this folder.
 

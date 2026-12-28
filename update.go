@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	_ "embed"
@@ -30,7 +31,6 @@ var build = "0"
 const (
 	repo      = "eack171/FreedomClips"
 	assetExe  = "FreedomClips.exe"
-	assetZip  = "FreedomClips-Windows.zip"
 	userAgent = "FreedomClips-Updater"
 )
 
@@ -365,7 +365,10 @@ func isOurs(path string) error {
 	return nil
 }
 
-// ---------- the video engine and noise filter, fetched once if they aren't next to the app ----------
+// ---------- the video engine and noise filter, packed into this program by build.sh ----------
+
+//go:embed pack/engine.zip
+var enginePack []byte
 
 type engineFile struct {
 	name string
@@ -419,6 +422,8 @@ next:
 	return false
 }
 
+// engineFetch unpacks the engine carried inside this program into the user's own app folder.
+// It runs once, and again only when a new version carries a different engine.
 func engineFetch() {
 	engMu.Lock()
 	if engSt.Busy || engSt.Ready {
@@ -428,38 +433,18 @@ func engineFetch() {
 	engSt = engineState{Busy: true}
 	engMu.Unlock()
 	err := func() error {
-		rel, err := latestRelease()
-		if err != nil {
-			return err
-		}
-		a := rel.find(assetZip)
-		if a == nil {
-			return errors.New("The latest release is missing its video engine.")
-		}
 		dir := engineDirs()[1]
-		if err = os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return errors.New("Can't write to " + dir + ".")
 		}
-		tmp := filepath.Join(dir, "download.zip")
-		defer os.Remove(tmp)
-		if err = fetch(a, tmp, func(d, t int64, sp float64) {
-			if t > 0 && sp > 0 {
-				engMu.Lock()
-				engSt.Progress, engSt.Eta = 95*float64(d)/float64(t), int(float64(t-d)/sp)+2
-				engMu.Unlock()
-			}
-		}); err != nil {
-			return err
-		}
-		z, err := zip.OpenReader(tmp)
+		z, err := zip.NewReader(bytes.NewReader(enginePack), int64(len(enginePack)))
 		if err != nil {
-			return errors.New("The download was damaged. Try again.")
+			return errors.New("This copy of Freedom Clips is damaged. Download it again.")
 		}
-		defer z.Close()
-		for _, f := range engineFiles {
+		for i, f := range engineFiles {
 			ok := false
 			for _, e := range z.File {
-				if filepath.Base(filepath.FromSlash(e.Name)) == f.name {
+				if e.Name == f.name {
 					if err = unpack(e, filepath.Join(dir, f.name), f.sum); err != nil {
 						return err
 					}
@@ -467,8 +452,11 @@ func engineFetch() {
 				}
 			}
 			if !ok {
-				return errors.New("The download is missing " + f.name + ".")
+				return errors.New("This copy of Freedom Clips is damaged. Download it again.")
 			}
+			engMu.Lock()
+			engSt.Progress = 100 * float64(i+1) / float64(len(engineFiles))
+			engMu.Unlock()
 		}
 		return nil
 	}()
@@ -498,7 +486,7 @@ func unpack(e *zip.File, to, want string) error {
 	w.Close()
 	if err != nil || hex.EncodeToString(sum.Sum(nil)) != want {
 		os.Remove(to + ".part")
-		return errors.New(e.Name + " was damaged in the download. Try again.")
+		return errors.New("Unpacking " + e.Name + " failed. The drive may be full, or your antivirus may have blocked it.")
 	}
 	return os.Rename(to+".part", to)
 }
