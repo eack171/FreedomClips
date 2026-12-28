@@ -80,7 +80,7 @@ func main() {
 	loadConfig()
 	jobInit()
 	os.RemoveAll(filepath.Join(cfg().SaveDir, ".buffer")) // leftovers from a crash or power cut
-	if old, _ := filepath.Glob(filepath.Join(clipsDir(), "~export-*.mp4")); len(old) > 0 {
+	if old, _ := filepath.Glob(filepath.Join(clipsDir(), "~export-*")); len(old) > 0 {
 		for _, o := range old {
 			os.Remove(o)
 		}
@@ -358,7 +358,9 @@ func trayUpdate(op uintptr) {
 		if st.Session {
 			tip = "Freedom Clips: recording session"
 		}
-		if st.Game != "" {
+		if st.Status == "paused" {
+			tip = "Freedom Clips: paused, you're out of the game"
+		} else if st.Game != "" {
 			tip += " (" + st.Game + ")"
 		}
 	}
@@ -371,7 +373,7 @@ func trayTicker() {
 	last := ""
 	for {
 		st := rec.State()
-		if k := fmt.Sprint(st.On, st.Session, st.Game); k != last && hidden != 0 {
+		if k := fmt.Sprint(st.On, st.Session, st.Game, st.Status); k != last && hidden != 0 {
 			last = k
 			pPostMessage.Call(hidden, wmTrayUpd, 0, 0)
 		}

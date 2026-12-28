@@ -377,6 +377,7 @@ type engineFile struct {
 }
 
 var engineFiles = []engineFile{
+	{"hdrcap.exe", 90624, "a632a63fee1402dbaf631d1894dd9904ec6ed08dbd1dc0fc46caf24cd3373eef"},
 	{"ffmpeg.exe", 99264000, "5af82a0d4fe2b9eae211b967332ea97edfc51c6b328ca35b827e73eac560dc0d"},
 	{"clipnoise.dll", 21573632, "352a8e0deb68eb2f86e835e5430271b6c6cb6d00b5be63a1cbcd302319f46f63"},
 }
@@ -404,12 +405,25 @@ func engineDirs() []string {
 	return []string{filepath.Dir(exe), filepath.Join(local, appID, "engine")}
 }
 
+func engineStamp() (s string) {
+	for _, f := range engineFiles {
+		s += f.sum[:12]
+	}
+	return
+}
+
 func engineFind() bool {
+	exe, _ := os.Executable()
 next:
 	for _, d := range engineDirs() {
 		for _, f := range engineFiles {
 			if st, err := os.Stat(filepath.Join(d, f.name)); err != nil || st.Size() != f.size {
 				continue next
+			}
+		}
+		if d != filepath.Dir(exe) { // our own unpacked copy has to come from this exact set
+			if b, _ := os.ReadFile(filepath.Join(d, "version.txt")); string(b) != engineStamp() {
+				continue
 			}
 		}
 		ffPath, enginePos = filepath.Join(d, "ffmpeg.exe"), d
@@ -453,6 +467,11 @@ func engineFetch() {
 			}
 			if !ok {
 				return errors.New("This copy of Freedom Clips is damaged. Download it again.")
+			}
+			if i == len(engineFiles)-1 {
+				if err = os.WriteFile(filepath.Join(dir, "version.txt"), []byte(engineStamp()), 0o644); err != nil {
+					return err
+				}
 			}
 			engMu.Lock()
 			engSt.Progress = 100 * float64(i+1) / float64(len(engineFiles))

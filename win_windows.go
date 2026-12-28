@@ -85,6 +85,10 @@ var (
 	pSetBkMode           = gdi32.NewProc("SetBkMode")
 	pPlaySound           = winmm.NewProc("PlaySoundW")
 	pSendTimeout         = user32.NewProc("SendMessageTimeoutW")
+	pIsIconic            = user32.NewProc("IsIconic")
+	pGetClientRect       = user32.NewProc("GetClientRect")
+	pClientToScreen      = user32.NewProc("ClientToScreen")
+	pGetMonitorInfo      = user32.NewProc("GetMonitorInfoW")
 	pMonitorFromRect     = user32.NewProc("MonitorFromRect")
 	pGetPlacement        = user32.NewProc("GetWindowPlacement")
 	pSetPlacement        = user32.NewProc("SetWindowPlacement")
@@ -104,8 +108,10 @@ type rect struct{ L, T, R, B int32 }
 
 var ffPath string
 
-func ffCmd(args ...string) *exec.Cmd {
-	c := exec.Command(ffPath, args...)
+func ffCmd(args ...string) *exec.Cmd { return toolCmd(ffPath, args...) }
+
+func toolCmd(path string, args ...string) *exec.Cmd {
+	c := exec.Command(path, args...)
 	c.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	return c
 }
@@ -304,37 +310,57 @@ type Monitor struct {
 	Y      int    `json:"y"`
 	W      int    `json:"w"`
 	H      int    `json:"h"`
+	HDR    bool   `json:"hdr"`
 	handle uintptr
+
+	Adapter int `json:"-"` // which graphics card the display is plugged into
+	Output  int `json:"-"`
+
+	Windowed bool   `json:"-"` // capture only the part in Region
+	Region   [4]int `json:"-"` // x, y, w, h inside the display
+	pipe     string // where the HDR helper delivers frames
 }
 
 func listMonitors() []Monitor {
 	out := []Monitor{}
-	iid := guid("{770AAE78-F26F-4DBA-A829-253C83D1B387}")
-	var f, ad *com
+	iid, iid6 := guid("{770AAE78-F26F-4DBA-A829-253C83D1B387}"), guid("{068346E8-AAEC-4B84-ADD7-137F513F77A1}")
+	var f *com
 	if pCreateDXGIFactory1.Find() == nil {
 		pCreateDXGIFactory1.Call(p(&iid), p(&f))
 	}
 	if f != nil {
 		defer f.release()
-		if f.call(12, 0, p(&ad)) == nil && ad != nil {
-			defer ad.release()
+		for a := 0; a < 8; a++ { // every graphics card, since each has its own displays
+			var ad *com
+			if f.call(12, uintptr(a), p(&ad)) != nil || ad == nil {
+				break
+			}
 			for i := 0; i < 16; i++ {
-				var o *com
+				var o, o6 *com
 				if ad.call(7, uintptr(i), p(&o)) != nil || o == nil {
 					break
 				}
 				var d struct {
-					name     [32]uint16
-					r        rect
-					attached int32
-					rot      uint32
-					mon      uintptr
+					name        [32]uint16
+					r           rect
+					attached    int32
+					rot         uint32
+					mon         uintptr
+					bits, space uint32
+					rest        [16]float32
 				}
 				if o.call(7, uintptr(unsafe.Pointer(&d))) == nil && d.attached != 0 {
-					out = append(out, Monitor{i, fmt.Sprintf("Display %d", len(out)+1), int(d.r.L), int(d.r.T), int(d.r.R - d.r.L), int(d.r.B - d.r.T), d.mon})
+					hdr := false
+					if o.call(0, p(&iid6), p(&o6)) == nil && o6 != nil {
+						hdr = o6.call(27, uintptr(unsafe.Pointer(&d))) == nil && d.space == 12 // HDR10
+						o6.release()
+					}
+					out = append(out, Monitor{Index: len(out), Adapter: a, Output: i, HDR: hdr, Name: fmt.Sprintf("Display %d", len(out)+1),
+						X: int(d.r.L), Y: int(d.r.T), W: int(d.r.R - d.r.L), H: int(d.r.B - d.r.T), handle: d.mon})
 				}
 				o.release()
 			}
+			ad.release()
 		}
 	}
 	if len(out) == 0 {
@@ -347,9 +373,11 @@ func listMonitors() []Monitor {
 
 func pickMonitor(want int, pid uint32) Monitor {
 	ms := listMonitors()
-	for _, m := range ms {
-		if m.Index == want {
-			return m
+	if !(cfg().GameOnly && pid != 0) { // "only the game" follows the game to whichever display it's on
+		for _, m := range ms {
+			if m.Index == want {
+				return m
+			}
 		}
 	}
 	if pid != 0 {
@@ -412,12 +440,73 @@ func mainWindow(pid uint32) uintptr {
 	if h, _, _ := pGetForegroundWindow.Call(); h != 0 && windowPid(h) == pid {
 		return h
 	}
+	var best uintptr
+	area := int64(-1)
 	for _, w := range allWindows() {
 		if w.pid == pid {
-			return w.hwnd
+			var r rect
+			pGetWindowRect.Call(w.hwnd, uintptr(unsafe.Pointer(&r)))
+			if a := int64(r.R-r.L) * int64(r.B-r.T); a > area {
+				best, area = w.hwnd, a
+			}
 		}
 	}
-	return 0
+	return best
+}
+
+// gameView says whether the game can be seen right now, and which part of its display it fills.
+type gameView struct {
+	away     bool
+	windowed bool
+	region   [4]int
+}
+
+func lookAtGame(pid uint32, name string) (v gameView) {
+	h := mainWindow(pid)
+	if h == 0 {
+		return // no window yet, or a protected game: record the display
+	}
+	if ic, _, _ := pIsIconic.Call(h); ic != 0 {
+		v.away = true
+		return
+	}
+	var c rect
+	var at struct{ x, y int32 }
+	pGetClientRect.Call(h, uintptr(unsafe.Pointer(&c)))
+	pClientToScreen.Call(h, uintptr(unsafe.Pointer(&at)))
+	mon, _, _ := pMonitorFromWindow.Call(h, 2)
+	mi := struct {
+		size       uint32
+		full, work rect
+		flags      uint32
+	}{size: 40}
+	if r, _, _ := pGetMonitorInfo.Call(mon, uintptr(unsafe.Pointer(&mi))); r == 0 || c.R < 64 || c.B < 64 {
+		return
+	}
+	g := rect{max(at.x, mi.full.L), max(at.y, mi.full.T), min(at.x+c.R, mi.full.R), min(at.y+c.B, mi.full.B)}
+	if g.R-g.L < 64 || g.B-g.T < 64 {
+		v.away = true // moved off the screen
+		return
+	}
+	mw, mh := int64(mi.full.R-mi.full.L), int64(mi.full.B-mi.full.T)
+	if int64(g.R-g.L)*int64(g.B-g.T) < mw*mh*97/100 {
+		v.windowed = true
+		v.region = [4]int{int(g.L - mi.full.L), int(g.T - mi.full.T), int(g.R-g.L) &^ 1, int(g.B-g.T) &^ 1}
+	}
+	fg, _, _ := pGetForegroundWindow.Call()
+	if fg == 0 || fg == h || fg == overlay {
+		return
+	}
+	if fp := windowPid(fg); fp != pid {
+		if n, ok := matchGame(exePath(fp), windowTitle(fg), cfg()); ok && n == name {
+			return // another window of the same game
+		}
+		var r rect
+		pGetWindowRect.Call(fg, uintptr(unsafe.Pointer(&r)))
+		// maximised windows poke a few pixels onto the next display, so a sliver doesn't count
+		v.away = min(r.R, g.R)-max(r.L, g.L) > 20 && min(r.B, g.B)-max(r.T, g.T) > 20
+	}
+	return
 }
 
 func exePath(pid uint32) string {

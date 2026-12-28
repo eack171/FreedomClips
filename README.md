@@ -33,7 +33,9 @@ All of them, and both clip lengths, can be changed in Settings.
 ### Recording
 - **Starts with your games.** Finds games from Steam, Epic, GOG, Xbox, EA, Ubisoft and Riot. Add any other program yourself, or leave one out.
 - **Clips, sessions, or both.** Instant clips come from a rolling buffer; sessions record from start to finish.
-- **Light on your PC.** Uses your AMD or NVIDIA graphics card to record when it can. It tests each method on your PC and picks the fastest that works.
+- **Only the game.** Pauses when you Alt-Tab, so your desktop, chats and browser stay out of recordings. Can be turned off.
+- **Works with any graphics card.** Uses AMD, NVIDIA or Intel graphics to record and export, and falls back to the processor. It tests each method on your PC and picks the fastest that works.
+- **HDR games** are converted to normal colors, so recordings look right everywhere.
 - **720p to 4K, 30, 60 or 120 fps.** 1080p 60 by default, about 9 GB an hour.
 - **Picks itself back up** if capture drops out, in the same file. Stops safely when the drive is nearly full.
 
@@ -54,7 +56,7 @@ All of them, and both clip lengths, can be changed in Settings.
 ![Selecting several clips](docs/select.png)
 
 ### Editor
-- Zoomable timeline that shows the sound and your bookmarks. Trim instantly, or to the exact frame.
+- Zoomable timeline that shows the sound and your bookmarks. Trim instantly, or to the exact frame, and cut parts out of the middle.
 - **Vertical video** for TikTok, Shorts and Reels: drag a frame to choose what stays, or keep the whole picture with blurred edges.
 - **Shrink for Discord** to fit 10, 50, 100 or 500 MB.
 - Export every bookmark as its own clip, play in slow motion, save a frame as a picture.

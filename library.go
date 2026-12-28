@@ -239,15 +239,16 @@ func renameItem(id, name string) (string, error) {
 // ---------- export ----------
 
 type ExportReq struct {
-	ID    string     `json:"id"`
-	Start float64    `json:"start"`
-	End   float64    `json:"end"`
-	Mode  string     `json:"mode"` // fast, exact, discord
-	MB    int        `json:"mb"`
-	Vol   [3]float64 `json:"vol"` // game, other, mic
-	Name  string     `json:"name"`
-	Crop  [4]float64 `json:"crop"`  // vertical: x, y, width, height as parts of the picture; all 0 fits the whole picture
-	Clean bool       `json:"clean"` // take background noise out of the mic track
+	ID    string       `json:"id"`
+	Start float64      `json:"start"`
+	End   float64      `json:"end"`
+	Mode  string       `json:"mode"` // fast, exact, discord
+	MB    int          `json:"mb"`
+	Vol   [3]float64   `json:"vol"` // game, other, mic
+	Name  string       `json:"name"`
+	Crop  [4]float64   `json:"crop"`  // vertical: x, y, width, height as parts of the picture; all 0 fits the whole picture
+	Cuts  [][2]float64 `json:"cuts"`  // parts to leave out
+	Clean bool         `json:"clean"` // take background noise out of the mic track
 }
 
 type Job struct {
@@ -301,11 +302,21 @@ func startExport(q ExportReq) (int, error) {
 	if name == "" {
 		name = strings.TrimSuffix(filepath.Base(src), filepath.Ext(src)) + " trim"
 	}
+	if len(q.Cuts) > 60 {
+		return 0, errors.New("That's more than 60 cuts. Export it in two halves.")
+	}
 	nm := Meta{Game: m.Game}
-	for _, k := range m.Marks {
-		if k >= q.Start && k <= q.End {
-			nm.Marks = append(nm.Marks, k-q.Start)
+	at, keep := 0.0, q.parts()
+	for _, p := range keep {
+		for _, k := range m.Marks {
+			if k >= p[0] && k <= p[1] {
+				nm.Marks = append(nm.Marks, at+k-p[0])
+			}
 		}
+		at += p[1] - p[0]
+	}
+	if at < 0.5 {
+		return 0, errors.New("There's nothing left after those cuts.")
 	}
 	return newJob(name, nm, func(j *Job, tmp string) (string, error) { return export(j, src, tmp, m, q) }), nil
 }
@@ -355,6 +366,78 @@ func newJob(name string, nm Meta, work func(j *Job, tmp string) (string, error))
 	return j.ID
 }
 
+// parts is what stays: the chosen range without the cuts. Slivers under a fifth of a second go too.
+func (q ExportReq) parts() [][2]float64 {
+	cuts := append([][2]float64{}, q.Cuts...)
+	sort.Slice(cuts, func(a, b int) bool { return cuts[a][0] < cuts[b][0] })
+	out, at := [][2]float64{}, q.Start
+	add := func(a, b float64) {
+		if b-a >= 0.2 {
+			out = append(out, [2]float64{a, b})
+		}
+	}
+	for _, c := range cuts {
+		if c[1] <= at || c[0] >= q.End || c[1] <= c[0] {
+			continue
+		}
+		add(at, c[0])
+		at = max(at, c[1])
+	}
+	add(at, q.End)
+	return out
+}
+
+// ---------- graphics card exports ----------
+
+var expEnc struct {
+	once sync.Once
+	args []string // nil when only the processor works
+	name string
+}
+
+var cpuEnc = []string{"-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p"}
+
+func exportEncoder() []string {
+	if !cfg().ExportGPU {
+		return nil
+	}
+	expEnc.once.Do(func() {
+		for _, e := range []struct {
+			name string
+			args []string
+		}{
+			{"AMD", []string{"-c:v", "h264_amf", "-usage", "transcoding", "-quality", "quality", "-rc", "cqp", "-qp_i", "19", "-qp_p", "21", "-pix_fmt", "nv12"}},
+			{"NVIDIA", []string{"-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "21", "-b:v", "0", "-pix_fmt", "nv12"}},
+			{"Intel", []string{"-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "21", "-pix_fmt", "nv12"}},
+			{"Windows", []string{"-c:v", "h264_mf", "-hw_encoding", "1", "-rate_control", "quality", "-quality", "80", "-pix_fmt", "nv12"}},
+		} {
+			a := append([]string{"-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=s=1280x720:r=60", "-frames:v", "20"}, e.args...)
+			if _, err := runFF(12*time.Second, append(a, "-f", "null", "-")...); err == nil {
+				expEnc.args, expEnc.name = e.args, e.name
+				logf("exports use: %s graphics", e.name)
+				return
+			}
+		}
+		logf("exports use: processor")
+	})
+	return expEnc.args
+}
+
+// encode makes video with the graphics card, and quietly falls back to the processor if the card refuses.
+func (j *Job) encode(dur, from, to float64, args func(enc []string) []string) error {
+	if e := exportEncoder(); e != nil {
+		err := j.run(dur, from, to, args(e)...)
+		jobMu.Lock()
+		stopped := j.stopped
+		jobMu.Unlock()
+		if err == nil || stopped {
+			return err
+		}
+		logf("graphics card export failed, using the processor: %v", err)
+	}
+	return j.run(dur, from, to, args(cpuEnc)...)
+}
+
 func (j *Job) run(dur, from, to float64, args ...string) error {
 	cmd := ffCmd(append([]string{"-nostdin", "-hide_banner", "-loglevel", "error", "-progress", "pipe:1"}, args...)...)
 	so, _ := cmd.StdoutPipe()
@@ -389,6 +472,11 @@ func (j *Job) run(dur, from, to float64, args ...string) error {
 }
 
 func export(j *Job, src, out string, m Meta, q ExportReq) (string, error) {
+	if p := q.parts(); len(p) == 1 {
+		q.Start, q.End = p[0][0], p[0][1]
+	} else {
+		return exportParts(j, src, out, m, q, p)
+	}
 	dur := q.End - q.Start
 	in := []string{"-ss", fmt.Sprintf("%.3f", q.Start), "-t", fmt.Sprintf("%.3f", dur), "-i", src}
 	if q.Clean && m.Tracks >= 4 {
@@ -422,8 +510,7 @@ func export(j *Job, src, out string, m Meta, q ExportReq) (string, error) {
 	case "exact":
 		a := append(append([]string{}, in...), "-map", "0:v:0")
 		a = append(a, audio(false, 192)...)
-		a = append(a, "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p")
-		return "", j.run(dur, 0, 1, append(a, fin...)...)
+		return "", j.encode(dur, 0, 1, func(enc []string) []string { return append(append(append([]string{}, a...), enc...), fin...) })
 	case "vertical":
 		vf := "split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,scale=108:192,gblur=sigma=5,scale=1080:1920:flags=bicubic,eq=brightness=-0.12[bg];" +
 			"[b]scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
@@ -435,8 +522,7 @@ func export(j *Job, src, out string, m Meta, q ExportReq) (string, error) {
 		}
 		a := append(append([]string{}, in...), "-map", "0:v:0", "-vf", vf)
 		a = append(a, audio(false, 192)...)
-		a = append(a, "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-maxrate", "16M", "-bufsize", "32M", "-pix_fmt", "yuv420p")
-		return note, j.run(dur, 0, 1, append(a, fin...)...)
+		return note, j.encode(dur, 0, 1, func(enc []string) []string { return append(append(append([]string{}, a...), enc...), fin...) })
 	case "discord":
 		target := float64(q.MB) * 1e6 * 0.96
 		ak := 96
@@ -486,6 +572,117 @@ func export(j *Job, src, out string, m Meta, q ExportReq) (string, error) {
 	a := append(append([]string{}, in...), "-map", "0:v:0", "-c:v", "copy")
 	a = append(a, audio(true, 192)...)
 	return "", j.run(dur, 0, 1, append(a, append([]string{"-avoid_negative_ts", "make_zero"}, fin...)...)...)
+}
+
+// exportParts leaves the cuts out. A quick trim joins the original video; everything else first
+// makes a frame-exact version of what stays, then runs the chosen export on that.
+func exportParts(j *Job, src, out string, m Meta, q ExportReq, parts [][2]float64) (string, error) {
+	mid := strings.TrimSuffix(out, ".mp4") + "-mid.mp4"
+	defer os.Remove(mid)
+	total := 0.0
+	for _, p := range parts {
+		total += p[1] - p[0]
+	}
+	plain := !q.Clean && q.Vol == [3]float64{1, 1, 1}
+	next := q
+	next.Cuts, next.Start = nil, 0
+	tell := func(v float64) { jobMu.Lock(); j.Progress = v; jobMu.Unlock() }
+	if q.Mode == "fast" {
+		// each piece starts on the full frame just before the cut, sound included, so nothing drifts
+		list := out + ".txt"
+		defer os.Remove(list)
+		var l strings.Builder
+		done := 0.0
+		for i, p := range parts {
+			ts := fmt.Sprintf("%s-%d.ts", strings.TrimSuffix(out, ".mp4"), i)
+			defer os.Remove(ts)
+			d := p[1] - p[0]
+			if err := j.run(d, 0.8*done/total, 0.8*(done+d)/total, "-noaccurate_seek", "-ss", fmt.Sprintf("%.3f", p[0]), "-t", fmt.Sprintf("%.3f", d), "-i", src,
+				"-map", "0:v:0", "-map", "0:a?", "-c", "copy", "-copypriorss:v", "1", "-copypriorss:a", "1", "-avoid_negative_ts", "make_zero", "-f", "mpegts", "-y", ts); err != nil {
+				return "", err
+			}
+			done += d
+			fmt.Fprintf(&l, "file '%s'\n", filepath.Base(ts))
+		}
+		if err := os.WriteFile(list, []byte(l.String()), 0o644); err != nil {
+			return "", err
+		}
+		to := out
+		if !plain {
+			to = mid
+		}
+		if err := j.run(total, 0.8, 1, "-f", "concat", "-safe", "0", "-i", list, "-map", "0", "-c", "copy", "-map_metadata", "-1", "-movflags", "+faststart", "-y", to); err != nil {
+			return "", err
+		}
+		note := fmt.Sprintf("%d parts joined", len(parts))
+		if plain {
+			return note, nil
+		}
+		var mm Meta
+		probe(mid, &mm)
+		next.End = mm.Duration
+		_, err := export(j, mid, out, mm, next)
+		return note, err
+	}
+	rate := 60
+	if m.FPS > 0 && m.FPS < 31 {
+		rate = 30
+	} else if m.FPS > 61 {
+		rate = 120
+	}
+	var g strings.Builder
+	var in []string
+	join := ""
+	for i, p := range parts {
+		d := math.Floor((p[1]-p[0])*float64(rate)) / float64(rate)
+		in = append(in, "-ss", fmt.Sprintf("%.4f", p[0]), "-t", fmt.Sprintf("%.4f", d+0.5), "-i", src)
+		fmt.Fprintf(&g, "[%d:v:0]setsar=1,fps=%d,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=1,trim=0:%.4f[v%d];\n", i, rate, d, i)
+		join += fmt.Sprintf("[v%d]", i)
+		for t := 0; t < m.Tracks; t++ {
+			// a hair of fade at each join, so there's no click
+			fmt.Fprintf(&g, "[%d:a:%d]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=0:%.4f,afade=t=in:d=0.01,afade=t=out:st=%.4f:d=0.01[a%d_%d];\n", i, t, d, max(0, d-0.01), i, t)
+			join += fmt.Sprintf("[a%d_%d]", i, t)
+		}
+	}
+	fmt.Fprintf(&g, "%sconcat=n=%d:v=1:a=%d[vout]", join, len(parts), m.Tracks)
+	for t := 0; t < m.Tracks; t++ {
+		fmt.Fprintf(&g, "[aout%d]", t)
+	}
+	script := out + ".graph.txt"
+	if err := os.WriteFile(script, []byte(g.String()), 0o644); err != nil {
+		return "", err
+	}
+	defer os.Remove(script)
+	last := q.Mode == "exact" && plain
+	to, share := mid, 0.5
+	if last {
+		to, share = out, 1
+	}
+	a := append(in, "-/filter_complex", script, "-map", "[vout]")
+	for t := 0; t < m.Tracks; t++ {
+		a = append(a, "-map", fmt.Sprintf("[aout%d]", t))
+	}
+	if err := j.encode(total, 0, share, func(enc []string) []string {
+		return append(append(append([]string{}, a...), enc...), "-g", strconv.Itoa(rate), "-c:a", "aac", "-b:a", "192k", "-map_metadata", "-1", "-movflags", "+faststart", "-y", to)
+	}); err != nil {
+		return "", err
+	}
+	note := fmt.Sprintf("%d parts joined", len(parts))
+	if last {
+		return note, nil
+	}
+	tell(0.5)
+	var mm Meta
+	probe(mid, &mm)
+	next.End = mm.Duration
+	if q.Mode == "exact" { // only the sound still has to change
+		next.Mode = "fast"
+	}
+	n2, err := export(j, mid, out, mm, next)
+	if n2 != "" {
+		note += ", " + n2
+	}
+	return note, err
 }
 
 // discordShape picks the largest picture that still looks clean at this bitrate.
@@ -811,7 +1008,8 @@ func startReel(q ReelReq) (int, error) {
 			}
 			a = append(a, "-disposition:a:0", "default")
 		}
-		a = append(a, "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", "-g", strconv.Itoa(rate), "-c:a", "aac", "-b:a", "192k", "-map_metadata", "-1", "-movflags", "+faststart", "-y", tmp)
-		return fmt.Sprintf("%d clips", len(src)), j.run(length, 0, 1, a...)
+		return fmt.Sprintf("%d clips", len(src)), j.encode(length, 0, 1, func(enc []string) []string {
+			return append(append(append([]string{}, a...), enc...), "-g", strconv.Itoa(rate), "-c:a", "aac", "-b:a", "192k", "-map_metadata", "-1", "-movflags", "+faststart", "-y", tmp)
+		})
 	}), nil
 }

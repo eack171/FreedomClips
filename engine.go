@@ -51,6 +51,9 @@ type Recorder struct {
 	finished   chan struct{}
 	sess       *session
 	finishing  int
+	brk        atomic.Bool // capture has to restart: the game was left, or its window changed
+	view       gameView
+	capturing  bool
 	keepBuffer bool // clips were asked for, not just a session
 	mix        *Mixer
 	audio      *AudioCapture
@@ -85,8 +88,9 @@ var rec = &Recorder{mix: &Mixer{}}
 // ---------- encoder choice ----------
 
 type pipeline struct {
-	Name string
-	args func(m Monitor, w, h, fps int, br int) (in, enc []string)
+	Name   string
+	Helper bool // frames come from hdrcap.exe
+	args   func(m Monitor, w, h, fps int, br int) (in, enc []string)
 }
 
 func outSize(m Monitor, res int) (int, int) {
@@ -108,7 +112,11 @@ func dda(m Monitor, fps int) string {
 	if cfg().Cursor {
 		c = 1
 	}
-	return fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%d", m.Index, fps, c)
+	g := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%d", m.Output, fps, c)
+	if m.Windowed {
+		g += fmt.Sprintf(":offset_x=%d:offset_y=%d:video_size=%dx%d", m.Region[0], m.Region[1], m.Region[2], m.Region[3])
+	}
+	return g
 }
 
 func rc(br int) []string {
@@ -123,84 +131,191 @@ func gpuEnc(codec string) []string {
 		return []string{"-c:v", codec, "-preset", "p4", "-rc", "vbr"}
 	case "h264_qsv":
 		return []string{"-c:v", codec, "-preset", "fast"}
+	case "h264_mf":
+		return []string{"-c:v", codec, "-hw_encoding", "1", "-bsf:v", "dump_extra=freq=keyframe"}
 	}
 	return []string{"-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p"}
 }
 
-func pipelines() []pipeline {
+// Encoders in the order they're tried. The Windows one covers any other card with a video encoder.
+var encoders = []struct{ codec, name string }{
+	{"h264_amf", "AMD graphics card"}, {"h264_nvenc", "NVIDIA graphics card"}, {"h264_qsv", "Intel graphics"}, {"h264_mf", "Graphics card, through Windows"}, {"libx264", "Processor"},
+}
+
+func pipelines(m Monitor) []pipeline {
 	var out []pipeline
 	cpuScale := func(w, h int) string {
+		if m.Windowed { // keep the window's shape, with bars if needed
+			return fmt.Sprintf("scale=%d:%d:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear:out_color_matrix=bt709:out_range=tv,format=nv12,pad=%d:%d:-1:-1", w, h, w, h)
+		}
 		return fmt.Sprintf("scale=%d:%d:flags=bilinear:out_color_matrix=bt709:out_range=tv,format=nv12", w, h)
 	}
 	tags := []string{"-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"}
-	names := map[string]string{"h264_amf": "AMD graphics card", "h264_nvenc": "NVIDIA graphics card", "h264_qsv": "Intel graphics"}
-	for _, codec := range []string{"h264_amf", "h264_nvenc"} {
-		out = append(out, pipeline{names[codec], func(m Monitor, w, h, fps, br int) ([]string, []string) {
-			g := dda(m, fps)
-			if w != m.W || h != m.H {
-				g += fmt.Sprintf(",scale_d3d11=width=%d:height=%d:format=nv12", w, h)
+	m.HDR = m.HDR || hdrTest != ""
+	if m.HDR || m.Adapter > 0 { // our own capture: HDR colours, and displays on a second graphics card
+		for _, e := range encoders {
+			name := e.name
+			if m.HDR {
+				name += ", HDR"
 			}
-			return []string{"-f", "lavfi", "-i", g}, append(gpuEnc(codec), rc(br)...)
-		}})
-	}
-	for _, codec := range []string{"h264_amf", "h264_nvenc", "h264_qsv", "libx264"} {
-		n := names[codec] + " (compatible mode)"
-		if codec == "libx264" {
-			n = "Processor (slower)"
+			out = append(out, pipeline{Name: name, Helper: true, args: func(m Monitor, w, h, fps, br int) ([]string, []string) {
+				return []string{"-f", "rawvideo", "-pix_fmt", "nv12", "-video_size", fmt.Sprintf("%dx%d", w, h), "-framerate", strconv.Itoa(fps), "-i", m.pipe},
+					append(append(gpuEnc(e.codec), rc(br)...), tags...)
+			}})
 		}
-		out = append(out, pipeline{n, func(m Monitor, w, h, fps, br int) ([]string, []string) {
-			g := dda(m, fps) + ",hwdownload,format=bgra," + cpuScale(w, h)
-			return []string{"-f", "lavfi", "-i", g}, append(append(gpuEnc(codec), rc(br)...), tags...)
-		}})
 	}
-	out = append(out, pipeline{"Processor, basic capture (slowest)", func(m Monitor, w, h, fps, br int) ([]string, []string) {
+	if m.Adapter == 0 {
+		if !m.Windowed { // fastest: the picture never leaves the graphics card
+			for _, e := range encoders[:3] {
+				out = append(out, pipeline{Name: e.name, args: func(m Monitor, w, h, fps, br int) ([]string, []string) {
+					g := dda(m, fps)
+					if e.codec == "h264_qsv" {
+						g += fmt.Sprintf(",hwmap=derive_device=qsv,format=qsv,vpp_qsv=w=%d:h=%d:format=nv12", w, h)
+					} else if w != m.W || h != m.H {
+						g += fmt.Sprintf(",scale_d3d11=width=%d:height=%d:format=nv12", w, h)
+					}
+					return []string{"-f", "lavfi", "-i", g}, append(gpuEnc(e.codec), rc(br)...)
+				}})
+			}
+		}
+		for _, e := range encoders {
+			n := e.name + " (compatible mode)"
+			if e.codec == "libx264" {
+				n = "Processor (slower)"
+			}
+			out = append(out, pipeline{Name: n, args: func(m Monitor, w, h, fps, br int) ([]string, []string) {
+				return []string{"-f", "lavfi", "-i", dda(m, fps) + ",hwdownload,format=bgra," + cpuScale(w, h)}, append(append(gpuEnc(e.codec), rc(br)...), tags...)
+			}})
+		}
+	}
+	return append(out, pipeline{Name: "Processor, basic capture (slowest)", args: func(m Monitor, w, h, fps, br int) ([]string, []string) {
 		c := "0"
 		if cfg().Cursor {
 			c = "1"
 		}
-		return []string{"-f", "gdigrab", "-framerate", strconv.Itoa(fps), "-draw_mouse", c, "-offset_x", strconv.Itoa(m.X), "-offset_y", strconv.Itoa(m.Y),
-				"-video_size", fmt.Sprintf("%dx%d", m.W, m.H), "-i", "desktop"},
+		x, y, sw, sh := m.X, m.Y, m.W, m.H
+		if m.Windowed {
+			x, y, sw, sh = x+m.Region[0], y+m.Region[1], m.Region[2], m.Region[3]
+		}
+		return []string{"-f", "gdigrab", "-framerate", strconv.Itoa(fps), "-draw_mouse", c, "-offset_x", strconv.Itoa(x), "-offset_y", strconv.Itoa(y),
+				"-video_size", fmt.Sprintf("%dx%d", sw, sh), "-i", "desktop"},
 			append(append([]string{"-vf", cpuScale(w, h)}, append(gpuEnc("libx264"), rc(br)...)...), tags...)
 	}})
-	return out
 }
 
+// startHelper runs our own capture (hdrcap.exe) and says where its frames will arrive.
+// hdrTest is set only by test builds: it records a made-up HDR picture.
+var hdrTest string
+
+type helper struct {
+	cmd  *exec.Cmd
+	done chan struct{}
+}
+
+func startHelper(m *Monitor, w, h, fps int) (*helper, error) {
+	c := cfg()
+	m.pipe = fmt.Sprintf(`\\.\pipe\freedomclips-v-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	cur := "0"
+	if c.Cursor {
+		cur = "1"
+	}
+	a := []string{"--pipe", m.pipe, "--adapter", strconv.Itoa(m.Adapter), "--output", strconv.Itoa(m.Output), "--size", fmt.Sprintf("%d,%d", w, h),
+		"--fps", strconv.Itoa(fps), "--gain", fmt.Sprintf("%.2f", c.HDRGain), "--cursor", cur}
+	if hdrTest != "" {
+		a = append(a, "--test")
+	}
+	if m.Windowed {
+		a = append(a, "--region", fmt.Sprintf("%d,%d,%d,%d", m.Region[0], m.Region[1], m.Region[2], m.Region[3]))
+	}
+	cmd := toolCmd(filepath.Join(enginePos, "hdrcap.exe"), a...)
+	so, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	t := &tail{}
+	cmd.Stderr = t
+	if err = cmd.Start(); err != nil {
+		return nil, err
+	}
+	jobAdd(cmd.Process)
+	hp := &helper{cmd, make(chan struct{})}
+	ready := make(chan bool, 1)
+	go func() {
+		l, _ := bufio.NewReader(so).ReadString('\n')
+		ready <- strings.HasPrefix(l, "ready")
+		cmd.Wait()
+		close(hp.done)
+	}()
+	ok := false
+	select {
+	case ok = <-ready:
+	case <-time.After(6 * time.Second):
+	}
+	if !ok {
+		stopHelper(hp)
+		return nil, errors.New("own capture: " + lastLine(t.String()))
+	}
+	return hp, nil
+}
+
+func stopHelper(h *helper) {
+	if h != nil {
+		h.cmd.Process.Kill()
+		<-h.done
+	}
+}
+
+type probeState struct{ from, hit int }
+
 var (
-	probeMu   sync.Mutex
-	probeKey  string
-	probeFrom int
-	probeHit  int
+	probeMu  sync.Mutex
+	probeHit = map[string]*probeState{}
 )
 
 // pickPipeline tries each capture method for real and keeps the first that produces video.
 func pickPipeline(m Monitor, w, h, fps, br int, skipCurrent bool) (pipeline, error) {
 	probeMu.Lock()
 	defer probeMu.Unlock()
-	all := pipelines()
-	key := fmt.Sprint(m, w, h, fps)
-	if key != probeKey {
-		probeKey, probeFrom, probeHit = key, 0, -1
+	all := pipelines(m)
+	key := fmt.Sprint(m.Index, m.Adapter, m.W, m.H, m.HDR, m.Windowed, w, h, fps)
+	ps := probeHit[key]
+	if ps == nil {
+		ps = &probeState{0, -1}
+		probeHit[key] = ps
 	}
-	if skipCurrent && probeHit >= 0 {
-		probeFrom, probeHit = probeHit+1, -1
+	if skipCurrent && ps.hit >= 0 {
+		ps.from, ps.hit = ps.hit+1, -1
 	}
-	if probeHit >= 0 {
-		return all[probeHit], nil
+	if ps.hit >= 0 {
+		return all[ps.hit], nil
 	}
-	for i := probeFrom; i < len(all); i++ {
+	for i := ps.from; i < len(all); i++ {
+		var help *helper
+		if all[i].Helper {
+			var err error
+			if help, err = startHelper(&m, w, h, fps); err != nil {
+				logf("method %q not usable: %v", all[i].Name, err)
+				continue
+			}
+		}
 		in, enc := all[i].args(m, w, h, fps, br)
 		a := append([]string{"-hide_banner", "-loglevel", "error"}, in...)
 		a = append(a, "-frames:v", "20")
 		a = append(append(a, enc...), "-f", "null", "-")
 		out, err := runFF(12*time.Second, a...)
+		stopHelper(help)
 		if err == nil {
-			probeHit = i
+			ps.hit = i
 			logf("video method: %s", all[i].Name)
 			return all[i], nil
 		}
-		logf("method %q not usable: %s", all[i].Name, lastLine(out))
+		why := strings.ReplaceAll(strings.TrimSpace(out), "\n", " | ")
+		if len(why) > 400 {
+			why = why[:400]
+		}
+		logf("method %q not usable: %s", all[i].Name, why)
 	}
-	probeKey = ""
+	delete(probeHit, key)
 	return pipeline{}, errors.New("Couldn't capture the screen with any method. Update your graphics driver, then try again.")
 }
 
@@ -248,6 +363,8 @@ func (r *Recorder) Start(auto bool, game string, pid uint32, withSession bool) e
 	r.on, r.auto, r.game, r.pid, r.status, r.lastErr = true, auto, game, pid, "starting", ""
 	r.keepBuffer = auto
 	r.segs, r.lastEnd, r.started = nil, 0, time.Now()
+	r.view, r.capturing = gameView{}, false
+	r.brk.Store(false)
 	r.quit, r.finished = make(chan struct{}), make(chan struct{})
 	r.audio = startAudio(r.mix, pid)
 	r.mu.Unlock()
@@ -283,8 +400,37 @@ func (r *Recorder) Stop() {
 func (r *Recorder) supervise(c Config) {
 	fails, n := 0, 0
 	var w, h int
+	paused := false
+	go r.watchView(r.quit)
 	for {
+		if r.waitForGame() {
+			paused = true
+		}
+		select {
+		case <-r.quit:
+			r.finish("")
+			return
+		default:
+		}
 		m := pickMonitor(c.Monitor, r.pidNow())
+		r.mu.Lock()
+		if r.view.windowed {
+			m.Windowed, m.Region = true, r.view.region
+		}
+		r.mu.Unlock()
+		if m.W < 64 || m.H < 64 {
+			logf("display reports %dx%d, waiting", m.W, m.H)
+			fails++
+			if fails > 40 {
+				r.finish("Recording stopped: Windows isn't reporting a usable display.")
+				return
+			}
+			select {
+			case <-r.quit:
+			case <-time.After(300 * time.Millisecond):
+			}
+			continue
+		}
 		if w == 0 {
 			w, h = outSize(m, c.Res) // fixed for the whole run so pieces always join
 		}
@@ -295,10 +441,14 @@ func (r *Recorder) supervise(c Config) {
 			r.mu.Lock()
 			r.enc = pl.Name
 			offset := 0.0
-			if n > 0 {
-				offset = r.lastEnd + time.Since(r.lastAt).Seconds()
+			if n > 0 && r.lastEnd > 0 {
+				offset = r.lastEnd + 0.02
+				if !paused { // a real gap: hold the last picture so the timing stays true
+					offset = r.lastEnd + time.Since(r.lastAt).Seconds()
+				}
 			}
 			r.mu.Unlock()
+			paused = false
 			got := 0
 			got, err = r.capture(c, pl, m, w, h, br, n, offset)
 			n++
@@ -312,9 +462,16 @@ func (r *Recorder) supervise(c Config) {
 			return
 		default:
 		}
+		if r.brk.Load() {
+			paused, fails = true, 0
+			continue
+		}
 		if err == errDisk {
 			r.finish("Recording stopped: less than 3 GB free on the recording drive.")
 			return
+		}
+		if n == 0 {
+			w = 0 // nothing recorded yet, so the size can still change
 		}
 		fails++
 		logf("capture dropped (%d): %v", fails, err)
@@ -327,6 +484,71 @@ func (r *Recorder) supervise(c Config) {
 		case <-time.After(time.Duration(min(fails*300, 2000)) * time.Millisecond):
 		}
 	}
+}
+
+// look is what "only record the game" sees right now. Without a game, or with it off, everything counts.
+func (r *Recorder) look() gameView {
+	r.mu.Lock()
+	pid, name := r.pid, r.game
+	r.mu.Unlock()
+	if pid == 0 || !cfg().GameOnly {
+		return gameView{}
+	}
+	if !alive(pid) { // it just closed, and what's behind it is your desktop
+		return gameView{away: true}
+	}
+	return lookAtGame(pid, name)
+}
+
+// watchView notices within a moment when you leave the game or its window moves.
+func (r *Recorder) watchView(quit chan struct{}) {
+	t := time.NewTicker(120 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-quit:
+			return
+		case <-t.C:
+		}
+		if r.brk.Load() {
+			continue
+		}
+		v := r.look()
+		r.mu.Lock()
+		if r.capturing && v != r.view {
+			r.brk.Store(true)
+		}
+		r.mu.Unlock()
+	}
+}
+
+// waitForGame holds off capturing until the game is in front and its window has settled.
+func (r *Recorder) waitForGame() (waited bool) {
+	v := r.look()
+	same := time.Now()
+	first := !r.brk.Load()
+	for v.away || (!first && v.windowed && time.Since(same) < 400*time.Millisecond) {
+		waited = true
+		r.mu.Lock()
+		if v.away && r.status != "stopping" {
+			r.status = "paused"
+		}
+		r.mu.Unlock()
+		select {
+		case <-r.quit:
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+		if n := r.look(); n != v {
+			v, same = n, time.Now()
+		}
+	}
+	r.mu.Lock()
+	r.view = v
+	r.capturing = true
+	r.brk.Store(false)
+	r.mu.Unlock()
+	return waited
 }
 
 func errText(e error) string {
@@ -371,6 +593,14 @@ func (r *Recorder) capture(c Config, pl pipeline, m Monitor, w, h, br, n int, of
 	if err != nil {
 		return 0, err
 	}
+	var help *helper
+	if pl.Helper {
+		if help, err = startHelper(&m, w, h, c.FPS); err != nil {
+			pipe.Close()
+			return 0, err
+		}
+		defer stopHelper(help)
+	}
 	in, enc := pl.args(m, w, h, c.FPS, br)
 	a := append([]string{"-hide_banner", "-loglevel", "warning"}, in...)
 	if c.AudioOffsetMs != 0 {
@@ -395,6 +625,15 @@ func (r *Recorder) capture(c Config, pl pipeline, m Monitor, w, h, br, n int, of
 	}
 	jobAdd(cmd.Process)
 	exited := make(chan struct{})
+	if help != nil {
+		go func() { // our capture ended (display mode changed): wrap up and start again
+			select {
+			case <-help.done:
+				stdin.Write([]byte("q\n"))
+			case <-exited:
+			}
+		}()
+	}
 	stopMix := make(chan struct{})
 	mixDone := make(chan struct{})
 	go func() {
@@ -407,7 +646,7 @@ func (r *Recorder) capture(c Config, pl pipeline, m Monitor, w, h, br, n int, of
 	last.Store(time.Now().UnixNano())
 	diskFull := atomic.Bool{}
 	go func() { // stop on request, on stall, or when the drive fills
-		t := time.NewTicker(250 * time.Millisecond)
+		t := time.NewTicker(80 * time.Millisecond)
 		defer t.Stop()
 		asked := time.Time{}
 		nextDisk := time.Now().Add(10 * time.Second)
@@ -430,7 +669,7 @@ func (r *Recorder) capture(c Config, pl pipeline, m Monitor, w, h, br, n int, of
 				}
 			}
 			stalled := time.Since(time.Unix(0, last.Load())) > 8*time.Second
-			if (quitNow || diskFull.Load()) && asked.IsZero() {
+			if (quitNow || diskFull.Load() || r.brk.Load()) && asked.IsZero() {
 				asked = time.Now()
 				stdin.Write([]byte("q\n"))
 			}
@@ -455,11 +694,12 @@ func (r *Recorder) capture(c Config, pl pipeline, m Monitor, w, h, br, n int, of
 		if e1 != nil || e2 != nil {
 			continue
 		}
-		if math.IsNaN(base) { // some builds report times without the offset
+		if math.IsNaN(base) { // the first piece reports its start as 0, so go by where it ends
 			base = 0
-			if offset > 0 && s0 < offset-0.5 {
+			if s1 < offset {
 				base = offset
 			}
+			s0 = max(s0, offset-base)
 		}
 		got++
 		last.Store(time.Now().UnixNano())
@@ -483,9 +723,16 @@ func (r *Recorder) capture(c Config, pl pipeline, m Monitor, w, h, br, n int, of
 }
 
 func (r *Recorder) addSegment(s *segment, c Config) {
+	v := r.look()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.status == "starting" {
+	// this second may show something other than the game, so it's never kept
+	if r.brk.Load() || v != r.view {
+		r.brk.Store(true)
+		os.Remove(s.path)
+		return
+	}
+	if r.status == "starting" || r.status == "paused" {
 		r.status = "recording"
 	}
 	r.lastEnd, r.lastAt = s.end, time.Now()
@@ -519,7 +766,12 @@ func (r *Recorder) addSegment(s *segment, c Config) {
 }
 
 // now is the current position on the recording's own clock.
-func (r *Recorder) now() float64 { return r.lastEnd + time.Since(r.lastAt).Seconds() }
+func (r *Recorder) now() float64 {
+	if r.status == "paused" || r.brk.Load() {
+		return r.lastEnd
+	}
+	return r.lastEnd + time.Since(r.lastAt).Seconds()
+}
 
 var badName = regexp.MustCompile(`[^\p{L}\p{N} ._-]+`)
 
@@ -745,7 +997,10 @@ func (r *Recorder) State() RecState {
 	defer r.mu.Unlock()
 	st := RecState{On: r.on, Status: r.status, Game: r.game, Session: r.sess != nil, Encoder: r.enc, Error: r.lastErr, Finishing: r.finishing > 0}
 	if r.sess != nil {
-		st.Elapsed, st.Marks = time.Since(r.sess.at).Seconds(), len(r.sess.marks)
+		st.Marks = len(r.sess.marks)
+		if r.sess.hasOne { // time spent paused doesn't count
+			st.Elapsed = max(0, r.now()-r.sess.first)
+		}
 	}
 	if len(r.segs) > 0 {
 		st.Buffered = min(r.lastEnd-r.segs[0].start, float64(cfg().ClipSeconds))
