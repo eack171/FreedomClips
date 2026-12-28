@@ -17,8 +17,7 @@ Get **FreedomClips.exe** from the **[latest release](https://github.com/eack171/
 
 No internet on that PC? Download **FreedomClips-Windows.zip** instead, which has everything in it.
 
-**Coming from ClipRig?** Just run Freedom Clips. It closes ClipRig, brings your settings over, and keeps using your
-existing recordings folder.
+
 
 ## Hotkeys
 
