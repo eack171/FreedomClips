@@ -1,0 +1,53 @@
+# Every push to main builds Freedom Clips and publishes it as the latest release,
+# which is what the in-app updater looks at.
+name: Build Freedom Clips
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['README.md', 'docs/**', 'LICENSE']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Build number and release notes
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+          git = lambda *a: subprocess.run(["git", *a], capture_output=True, text=True, check=True).stdout
+          tags = [int(t[6:]) for t in git("tag").split() if re.fullmatch(r"build-\d+", t)]
+          n = max(tags, default=0) + 1
+          log = git("log", *([f"build-{n-1}..HEAD"] if n > 1 else []), "--no-merges", "--pretty=%s").splitlines()
+          skip = re.compile(r"^(Create|Update|Add) \S*(build\.yml|README\.md)$|^Add files via upload$")
+          new = [c for c in log if c and not skip.match(c)] or ["Small fixes"]
+          old = [e for e in json.load(open("ui/changelog.json")) if e["build"] < n]
+          mine = [e for e in json.load(open("ui/changelog.json")) if e["build"] == n]
+          entry = mine[0] if mine else {"build": n, "date": git("log", "-1", "--pretty=%cs").strip(), "changes": new}
+          json.dump([entry] + old, open("ui/changelog.json", "w"), ensure_ascii=False)
+          open("notes.md", "w").write("## What's new\n\n" + "\n".join("- " + c for c in entry["changes"]) +
+            "\n\nDownload **FreedomClips.exe** and double-click it. No internet on that PC? Get **FreedomClips-Windows.zip**.\n")
+          open(os.environ["GITHUB_ENV"], "a").write(f"N={n}\n")
+          PY
+          cat notes.md
+      - run: sudo apt-get update && sudo apt-get install -y binutils-mingw-w64-x86-64
+      - run: bash build.sh $N
+      - name: Video engine
+        run: |
+          curl -fsSL -o ff.zip https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.zip
+          echo "e2aaeaa0fdbc397d4794828086424d4aaa2102cef1fb6874f6ffd29c0b88b673  ff.zip" | sha256sum -c
+          mkdir -p "dist/Freedom Clips" && unzip -q ff.zip -d ff
+          cp ff/*/bin/ffmpeg.exe dist/FreedomClips.exe engine/* LICENSE "dist/Freedom Clips/"
+          cd dist && zip -qr -9 FreedomClips-Windows.zip "Freedom Clips"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "build-$N" dist/FreedomClips.exe dist/FreedomClips-Windows.zip --target "$GITHUB_SHA" --title "Freedom Clips build-$N" --latest --notes-file notes.md
