@@ -46,6 +46,7 @@ All of them, and both clip lengths, can be changed in Settings.
 ### Library
 - Hover to preview, search, sort, filter by game, and star favorites.
 - **Delete many at once.** Press **Select**, or Ctrl-click and Shift-click, then **Delete**. Deleted recordings go to the Recycle Bin.
+- **Highlight reels.** Select a few clips, press **Make a reel**, put them in order, and they become one video, with or without fades.
 - **Copy file**, then Ctrl+V in Discord to send it.
 - Change the recordings folder and take your existing recordings along.
 - An optional storage limit that removes the oldest sessions, never clips or favorites. Off by default.
@@ -54,6 +55,7 @@ All of them, and both clip lengths, can be changed in Settings.
 
 ### Editor
 - Zoomable timeline that shows the sound and your bookmarks. Trim instantly, or to the exact frame.
+- **Vertical video** for TikTok, Shorts and Reels: drag a frame to choose what stays, or keep the whole picture with blurred edges.
 - **Shrink for Discord** to fit 10, 50, 100 or 500 MB.
 - Export every bookmark as its own clip, play in slow motion, save a frame as a picture.
 - Change each track's volume, or clean up the mic on a clip you already recorded.

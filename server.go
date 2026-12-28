@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -303,6 +304,39 @@ func routes(mux *http.ServeMux) {
 	post(mux, "/export", func(q ExportReq) (any, error) {
 		n, err := startExport(q)
 		return map[string]int{"job": n}, err
+	})
+	post(mux, "/reel", func(q ReelReq) (any, error) {
+		n, err := startReel(q)
+		return map[string]int{"job": n}, err
+	})
+	egg := filepath.Join(dataDir, "picture.bin")
+	mux.HandleFunc("GET /egg", func(w http.ResponseWriter, r *http.Request) {
+		b, err := os.ReadFile(egg)
+		if err != nil {
+			http.Error(w, "none", 404)
+			return
+		}
+		w.Header().Set("Content-Type", http.DetectContentType(b))
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write(b)
+	})
+	mux.HandleFunc("POST /egg", func(w http.ResponseWriter, r *http.Request) {
+		b, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 20<<20))
+		if err != nil {
+			reply(w, nil, errors.New("That picture is over 20 MB."))
+			return
+		}
+		switch http.DetectContentType(b) {
+		case "image/png", "image/jpeg", "image/gif", "image/webp":
+			reply(w, nil, os.WriteFile(egg, b, 0o644))
+		default:
+			if len(b) == 0 { // back to the default
+				os.Remove(egg)
+				reply(w, nil, nil)
+				return
+			}
+			reply(w, nil, errors.New("Pick a PNG, JPG, GIF or WebP picture."))
+		}
 	})
 	post(mux, "/cancel", func(q struct {
 		Job int `json:"job"`

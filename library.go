@@ -246,6 +246,7 @@ type ExportReq struct {
 	MB    int        `json:"mb"`
 	Vol   [3]float64 `json:"vol"` // game, other, mic
 	Name  string     `json:"name"`
+	Crop  [4]float64 `json:"crop"`  // vertical: x, y, width, height as parts of the picture; all 0 fits the whole picture
 	Clean bool       `json:"clean"` // take background noise out of the mic track
 }
 
@@ -300,11 +301,21 @@ func startExport(q ExportReq) (int, error) {
 	if name == "" {
 		name = strings.TrimSuffix(filepath.Base(src), filepath.Ext(src)) + " trim"
 	}
+	nm := Meta{Game: m.Game}
+	for _, k := range m.Marks {
+		if k >= q.Start && k <= q.End {
+			nm.Marks = append(nm.Marks, k-q.Start)
+		}
+	}
+	return newJob(name, nm, func(j *Job, tmp string) (string, error) { return export(j, src, tmp, m, q) }), nil
+}
+
+// newJob queues one export and adds the result to Clips when it's done.
+func newJob(name string, nm Meta, work func(j *Job, tmp string) (string, error)) int {
 	os.MkdirAll(clipsDir(), 0o755)
-	out := freshPath(clipsDir(), name)
 	jobMu.Lock()
 	jobSeq++
-	j := &Job{ID: jobSeq, Name: strings.TrimSuffix(filepath.Base(out), ".mp4")}
+	j := &Job{ID: jobSeq, Name: name}
 	jobs = append(jobs, j)
 	if len(jobs) > 60 {
 		jobs = jobs[len(jobs)-60:]
@@ -314,8 +325,10 @@ func startExport(q ExportReq) (int, error) {
 		tmp := filepath.Join(clipsDir(), fmt.Sprintf("~export-%d-%d.mp4", os.Getpid(), j.ID))
 		exportSem <- struct{}{} // one at a time, so games and the editor stay smooth
 		defer func() { <-exportSem }()
-		note, err := export(j, src, tmp, m, q)
+		note, err := work(j, tmp)
+		out := ""
 		if err == nil {
+			out = freshPath(clipsDir(), name)
 			err = os.Rename(tmp, out)
 		}
 		jobMu.Lock()
@@ -331,19 +344,15 @@ func startExport(q ExportReq) (int, error) {
 			}
 			return
 		}
-		nm := Meta{Game: m.Game, Created: time.Now()}
-		for _, k := range m.Marks {
-			if k >= q.Start && k <= q.End {
-				nm.Marks = append(nm.Marks, k-q.Start)
-			}
-		}
+		nm.Created = time.Now()
 		writeMeta(out, nm)
 		if st, e := os.Stat(out); e == nil {
 			j.Bytes = st.Size()
 		}
+		j.Name = strings.TrimSuffix(filepath.Base(out), ".mp4")
 		j.Progress, j.Note, j.Item = 1, note, idOf(out)
 	}()
-	return j.ID, nil
+	return j.ID
 }
 
 func (j *Job) run(dur, from, to float64, args ...string) error {
@@ -415,6 +424,19 @@ func export(j *Job, src, out string, m Meta, q ExportReq) (string, error) {
 		a = append(a, audio(false, 192)...)
 		a = append(a, "-c:v", "libx264", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p")
 		return "", j.run(dur, 0, 1, append(a, fin...)...)
+	case "vertical":
+		vf := "split[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,scale=108:192,gblur=sigma=5,scale=1080:1920:flags=bicubic,eq=brightness=-0.12[bg];" +
+			"[b]scale=1080:1920:force_original_aspect_ratio=decrease:flags=lanczos[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,setsar=1"
+		note := "vertical, whole picture"
+		if c := q.Crop; c[2] > 0 && c[3] > 0 {
+			w, h := clampF(c[2], 0.02, 1), clampF(c[3], 0.02, 1)
+			vf = fmt.Sprintf("crop=trunc(iw*%.5f/2)*2:trunc(ih*%.5f/2)*2:iw*%.5f:ih*%.5f,scale=1080:1920:flags=lanczos,setsar=1", w, h, clampF(c[0], 0, 1-w), clampF(c[1], 0, 1-h))
+			note = "vertical"
+		}
+		a := append(append([]string{}, in...), "-map", "0:v:0", "-vf", vf)
+		a = append(a, audio(false, 192)...)
+		a = append(a, "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-maxrate", "16M", "-bufsize", "32M", "-pix_fmt", "yuv420p")
+		return note, j.run(dur, 0, 1, append(a, fin...)...)
 	case "discord":
 		target := float64(q.MB) * 1e6 * 0.96
 		ak := 96
@@ -656,4 +678,140 @@ func moveRecordings(to string) (left int, err error) {
 	c.SaveDir = to
 	logf("moved %d files to %s, %d left behind", moved, to, left)
 	return left, saveConfig(c)
+}
+
+// ---------- highlight reel ----------
+
+type ReelReq struct {
+	IDs  []string `json:"ids"`
+	Fade bool     `json:"fade"`
+	Name string   `json:"name"`
+}
+
+const (
+	reelFade = 0.5
+	reelMax  = 40
+)
+
+// startReel joins clips, in the order given, into one video. The separate sound tracks are
+// kept when every clip has them, so the reel's volumes can still be changed in the editor.
+func startReel(q ReelReq) (int, error) {
+	if len(q.IDs) < 2 {
+		return 0, errors.New("Pick at least two clips.")
+	}
+	if len(q.IDs) > reelMax {
+		return 0, fmt.Errorf("A reel can have up to %d clips.", reelMax)
+	}
+	var src []string
+	var ms []Meta
+	total := 0.0
+	w, h, fps, tracks, game := 0, 0, 0.0, 4, ""
+	for i, id := range q.IDs {
+		p, err := itemPath(id)
+		if err != nil {
+			return 0, err
+		}
+		m := readMeta(p)
+		if m.Duration == 0 || m.FPS == 0 {
+			probe(p, &m)
+		}
+		if m.Duration < 1.2 || m.W == 0 {
+			return 0, errors.New(strings.TrimSuffix(filepath.Base(p), ".mp4") + " is too short or can't be read.")
+		}
+		if m.W*m.H > w*h {
+			w, h = m.W, m.H
+		}
+		fps = max(fps, m.FPS)
+		if m.Tracks < 4 {
+			tracks = 1
+		}
+		if i == 0 {
+			game = m.Game
+		} else if m.Game != game {
+			game = "Highlights"
+		}
+		total += m.Duration
+		src, ms = append(src, p), append(ms, m)
+	}
+	if total > 3600 {
+		return 0, errors.New("That adds up to more than an hour. Pick fewer clips, or trim them first.")
+	}
+	w, h = w&^1, h&^1
+	rate := 60
+	if fps > 0 && fps < 31 {
+		rate = 30
+	} else if fps > 61 {
+		rate = 120
+	}
+	var g strings.Builder
+	for i, m := range ms {
+		d := math.Floor(m.Duration*float64(rate)) / float64(rate)
+		ms[i].Duration = d
+		fmt.Fprintf(&g, "[%d:v:0]scale=%d:%d:force_original_aspect_ratio=decrease:flags=bicubic,pad=%d:%d:-1:-1,setsar=1,fps=%d,format=yuv420p,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop_duration=2,trim=0:%.4f,settb=1/%d[v%d];\n", i, w, h, w, h, rate, d, rate, i)
+		for t := 0; t < tracks; t++ {
+			if m.Tracks == 0 {
+				fmt.Fprintf(&g, "anullsrc=r=48000:cl=stereo,atrim=0:%.4f[a%d_%d];\n", d, i, t)
+			} else {
+				fmt.Fprintf(&g, "[%d:a:%d]aresample=48000:async=1:first_pts=0,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=0:%.4f,asetpts=PTS-STARTPTS[a%d_%d];\n", i, t, d, i, t)
+			}
+		}
+	}
+	length := 0.0
+	if q.Fade {
+		v := "v0"
+		length = ms[0].Duration
+		for i := 1; i < len(ms); i++ {
+			fmt.Fprintf(&g, "[%s][v%d]xfade=transition=fade:duration=%.2f:offset=%.4f[x%d];\n", v, i, reelFade, length-reelFade, i)
+			v = fmt.Sprintf("x%d", i)
+			length += ms[i].Duration - reelFade
+		}
+		fmt.Fprintf(&g, "[%s]null[vout]", v)
+		for t := 0; t < tracks; t++ {
+			a := fmt.Sprintf("a0_%d", t)
+			for i := 1; i < len(ms); i++ {
+				fmt.Fprintf(&g, ";\n[%s][a%d_%d]acrossfade=d=%.2f[y%d_%d]", a, i, t, reelFade, i, t)
+				a = fmt.Sprintf("y%d_%d", i, t)
+			}
+			fmt.Fprintf(&g, ";\n[%s]anull[aout%d]", a, t)
+		}
+	} else {
+		for i, m := range ms {
+			fmt.Fprintf(&g, "[v%d]", i)
+			for t := 0; t < tracks; t++ {
+				fmt.Fprintf(&g, "[a%d_%d]", i, t)
+			}
+			length += m.Duration
+		}
+		fmt.Fprintf(&g, "concat=n=%d:v=1:a=%d[vout]", len(ms), tracks)
+		for t := 0; t < tracks; t++ {
+			fmt.Fprintf(&g, "[aout%d]", t)
+		}
+	}
+	name := safeName(q.Name)
+	if name == "" {
+		name = "Highlights " + time.Now().Format("2006-01-02")
+	}
+	return newJob(name, Meta{Game: game}, func(j *Job, tmp string) (string, error) {
+		script := tmp + ".txt" // too long for a command line with many clips
+		if err := os.WriteFile(script, []byte(g.String()), 0o644); err != nil {
+			return "", err
+		}
+		defer os.Remove(script)
+		var a []string
+		for _, p := range src {
+			a = append(a, "-i", p)
+		}
+		a = append(a, "-/filter_complex", script, "-map", "[vout]")
+		for t := 0; t < tracks; t++ {
+			a = append(a, "-map", fmt.Sprintf("[aout%d]", t))
+		}
+		if tracks == 4 {
+			for t, n := range []string{"Mix", "Game", "PC and chat", "Microphone"} {
+				a = append(a, fmt.Sprintf("-metadata:s:a:%d", t), "handler_name="+n)
+			}
+			a = append(a, "-disposition:a:0", "default")
+		}
+		a = append(a, "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p", "-g", strconv.Itoa(rate), "-c:a", "aac", "-b:a", "192k", "-map_metadata", "-1", "-movflags", "+faststart", "-y", tmp)
+		return fmt.Sprintf("%d clips", len(src)), j.run(length, 0, 1, a...)
+	}), nil
 }
