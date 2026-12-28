@@ -2,7 +2,7 @@
 
 *by Eack171*
 
-A lightweight, free game recorder for Windows. Save the last 30 seconds with one key, record whole sessions, and keep your voice clear with AI noise removal. No account, no uploads, no watermark. Made with AI for personal use.
+Freedom Clips: a lightweight, free game clip and session recorder for Windows. Save the last 30 seconds with one key, record whole sessions, trim and share them, and keep your voice clear with AI mic noise removal. No account, no uploads, no watermark. Made with AI for personal use.
 
 ![The Freedom Clips library](docs/library.png)
 
@@ -14,9 +14,7 @@ Get **FreedomClips.exe** from the **[latest release](https://github.com/eack171/
    because the app isn't code-signed: click **More info → Run anyway**.
 2. Launch a game. Recording starts by itself.
 
-It's one self-contained file of about 50 MB: nothing else to download or install.
-
-
+It's one self-contained file (about 60 MB): nothing else to download or install, and it works without internet.
 
 ## Hotkeys
 
@@ -49,6 +47,8 @@ All of them, and both clip lengths, can be changed in Settings.
 - Hover to preview, search, sort, filter by game, and star favorites.
 - **Delete many at once.** Press **Select**, or Ctrl-click and Shift-click, then **Delete**. Deleted recordings go to the Recycle Bin.
 - **Copy file**, then Ctrl+V in Discord to send it.
+- Change the recordings folder and take your existing recordings along.
+- An optional storage limit that removes the oldest sessions, never clips or favorites. Off by default.
 
 ![Selecting several clips](docs/select.png)
 
