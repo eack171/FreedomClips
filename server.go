@@ -320,6 +320,12 @@ func routes(mux *http.ServeMux) {
 		return nil, nil
 	})
 	post(mux, "/pickfolder", func(none) (any, error) { return map[string]string{"path": pickFolder()}, nil })
+	post(mux, "/movefolder", func(q struct {
+		Path string `json:"path"`
+	}) (any, error) {
+		n, err := moveRecordings(q.Path)
+		return map[string]int{"left": n}, err
+	})
 	post(mux, "/openfolder", func(none) (any, error) { os.MkdirAll(cfg().SaveDir, 0o755); openPath(cfg().SaveDir); return nil, nil })
 	post(mux, "/quit", func(none) (any, error) { go quitApp(); return nil, nil })
 }

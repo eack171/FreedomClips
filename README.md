@@ -75,7 +75,7 @@ All of them, and both clip lengths, can be changed in Settings.
 Recordings never leave your PC. The only thing Freedom Clips contacts is this GitHub page, for updates, and automatic checks can be turned off in Settings.
 
 ## Where things are
-- Recordings: `Videos\Freedom Clips` (or your ClipRig folder if you had one)
+- Recordings: `Videos\Freedom Clips`
 - Settings and log: `%APPDATA%\FreedomClips`
 - Video engine (unpacked from the .exe the first time it runs): `%LOCALAPPDATA%\FreedomClips\engine`
 

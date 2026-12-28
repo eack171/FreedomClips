@@ -206,23 +206,3 @@ func (l Look) background() string {
 	}
 	return builtIn["freedom"]
 }
-
-// moveIn brings settings over from ClipRig, this app's old name. Recordings stay where they are.
-func moveIn() {
-	if _, err := os.Stat(filepath.Join(dataDir, "config.json")); err == nil {
-		return
-	}
-	old := filepath.Join(filepath.Dir(dataDir), "ClipRig")
-	if _, err := os.Stat(old); err != nil {
-		return
-	}
-	c := defaultConfig()
-	home, _ := os.UserHomeDir()
-	c.SaveDir = filepath.Join(home, "Videos", "ClipRig")
-	if b, err := os.ReadFile(filepath.Join(old, "config.json")); err == nil {
-		json.Unmarshal(b, &c)
-	}
-	if saveConfig(c) == nil {
-		logf("settings moved over from ClipRig")
-	}
-}

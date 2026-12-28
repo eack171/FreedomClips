@@ -18,7 +18,6 @@ import (
 
 	webview "github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 )
 
 //go:embed assets/saved.wav
@@ -78,8 +77,6 @@ func main() {
 		windows.SetEvent(showEvent) // already running: ask it to show its window
 		return
 	}
-	retireOld()
-	moveIn()
 	loadConfig()
 	jobInit()
 	os.RemoveAll(filepath.Join(cfg().SaveDir, ".buffer")) // leftovers from a crash or power cut
@@ -626,25 +623,4 @@ func dressWindow(h uintptr) {
 			}
 		}
 	}()
-}
-
-// retireOld closes ClipRig (this app's old name) properly if it's still running, and stops it starting with Windows.
-func retireOld() {
-	if k, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.SET_VALUE); err == nil {
-		k.DeleteValue("ClipRig")
-		k.Close()
-	}
-	h, _, _ := pFindWindow.Call(pu("ClipRigHidden"), 0)
-	if h == 0 {
-		return
-	}
-	var out uintptr
-	pSendTimeout.Call(h, 0x16, 1, 0, 0, 15000, uintptr(unsafe.Pointer(&out))) // finish any recording
-	pPostMessage.Call(h, wmQuitApp, 0, 0)
-	for i := 0; i < 25; i++ {
-		time.Sleep(200 * time.Millisecond)
-		if h, _, _ = pFindWindow.Call(pu("ClipRigHidden"), 0); h == 0 {
-			return
-		}
-	}
 }

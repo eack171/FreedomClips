@@ -606,3 +606,54 @@ func dirSize(d string) (n int64) {
 	}
 	return
 }
+
+// moveRecordings changes the recordings folder and takes everything already recorded along.
+// Nothing is overwritten or deleted; files whose name is taken stay where they were.
+func moveRecordings(to string) (left int, err error) {
+	if !filepath.IsAbs(to) {
+		return 0, errors.New("Pick a folder first.")
+	}
+	c := cfg()
+	from := c.SaveDir
+	if strings.EqualFold(filepath.Clean(from), filepath.Clean(to)) {
+		return 0, nil
+	}
+	if st := rec.State(); st.On || st.Finishing {
+		return 0, errors.New("Stop recording first, then move your recordings.")
+	}
+	for _, j := range jobList() {
+		if !j.Done {
+			return 0, errors.New("Wait for your exports to finish first.")
+		}
+	}
+	if !strings.EqualFold(filepath.VolumeName(from), filepath.VolumeName(to)) {
+		return 0, errors.New("That folder is on another drive. Copy your recordings there in File Explorer, then change the folder without moving.")
+	}
+	moved := 0
+	for _, sub := range []string{"Clips", "Sessions", "Pictures", ".library"} {
+		es, _ := os.ReadDir(filepath.Join(from, sub))
+		if len(es) == 0 {
+			continue
+		}
+		if err := os.MkdirAll(filepath.Join(to, sub), 0o755); err != nil {
+			return 0, errors.New("Can't write to that folder.")
+		}
+		for _, e := range es {
+			n := filepath.Join(to, sub, e.Name())
+			if _, err := os.Stat(n); err == nil {
+				left++
+			} else if os.Rename(filepath.Join(from, sub, e.Name()), n) != nil {
+				left++
+			} else {
+				moved++
+			}
+		}
+		os.Remove(filepath.Join(from, sub)) // only goes if it's empty
+	}
+	hideFile(filepath.Join(to, ".library"))
+	os.Remove(filepath.Join(from, ".buffer"))
+	os.Remove(from)
+	c.SaveDir = to
+	logf("moved %d files to %s, %d left behind", moved, to, left)
+	return left, saveConfig(c)
+}
