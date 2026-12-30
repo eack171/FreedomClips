@@ -243,7 +243,7 @@ type AudioCapture struct {
 }
 
 func startAudio(m *Mixer, pid uint32) *AudioCapture {
-	a := &AudioCapture{mix: m, pid: pid, stop: make(chan struct{})}
+	a := &AudioCapture{mix: m, pid: pid, stop: make(chan struct{}), tap: reactor.push}
 	for _, k := range []srcKind{srcGame, srcOther, srcMic} {
 		a.wg.Add(1)
 		go a.loop(k)

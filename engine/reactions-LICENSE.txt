@@ -1,0 +1,5 @@
+reactions.dll recognises laughing and yelling with YAMNet, a sound model by the TensorFlow
+Authors (Google), used under the Apache License 2.0: https://www.apache.org/licenses/LICENSE-2.0
+https://github.com/tensorflow/models/tree/master/research/audioset/yamnet
+The weights were converted (half precision, batch normalisation folded in) from the PyTorch
+port by Haochen Wang, MIT License: https://github.com/w-hc/torch_audioset

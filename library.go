@@ -30,6 +30,7 @@ type Meta struct {
 	Tracks   int       `json:"tracks"`
 	FPS      float64   `json:"fps"`
 	Fav      bool      `json:"fav"`
+	Auto     string    `json:"auto,omitempty"` // the reaction that made this clip
 	Size     int64     `json:"probedSize"`
 }
 

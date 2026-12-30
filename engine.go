@@ -53,6 +53,9 @@ type Recorder struct {
 	finishing  int
 	brk        atomic.Bool // capture has to restart: the game was left, or its window changed
 	view       gameView
+	mom        *moment // a reaction being recorded right now
+	lastMom    float64 // where the previous one ended
+	lastReact  float64
 	capturing  bool
 	keepBuffer bool // clips were asked for, not just a session
 	mix        *Mixer
@@ -364,6 +367,7 @@ func (r *Recorder) Start(auto bool, game string, pid uint32, withSession bool) e
 	r.keepBuffer = auto
 	r.segs, r.lastEnd, r.started = nil, 0, time.Now()
 	r.view, r.capturing = gameView{}, false
+	r.mom, r.lastMom, r.lastReact = nil, 0, -60
 	r.brk.Store(false)
 	r.quit, r.finished = make(chan struct{}), make(chan struct{})
 	r.audio = startAudio(r.mix, pid)
@@ -561,6 +565,9 @@ func errText(e error) string {
 func (r *Recorder) pidNow() uint32 { r.mu.Lock(); defer r.mu.Unlock(); return r.pid }
 
 func (r *Recorder) finish(msg string) {
+	r.mu.Lock()
+	r.closeMoment() // a laugh right before the game closed still counts
+	r.mu.Unlock()
 	r.closeSession()
 	r.mu.Lock()
 	a, dir, segs, fin := r.audio, r.runDir, r.segs, r.finished
@@ -751,11 +758,22 @@ func (r *Recorder) addSegment(s *segment, c Config) {
 	}
 	cc := cfg()
 	keep := float64(cc.ClipSeconds) + 6
+	if cc.React == "clip" || cc.React == "only" {
+		keep = max(keep, float64(cc.ReactBefore)+6)
+	}
 	if cc.HotLong != "" {
 		keep = max(keep, float64(cc.LongSeconds)+6)
 	}
 	i := 0
-	for i < len(r.segs)-1 && r.segs[i].end < s.end-keep {
+	floor := s.end - keep
+	if r.mom != nil {
+		if s.end >= r.mom.end {
+			r.closeMoment()
+		} else {
+			floor = min(floor, r.mom.start-1)
+		}
+	}
+	for i < len(r.segs)-1 && r.segs[i].end < floor {
 		r.segs[i].dead.Store(true)
 		if r.segs[i].hold.Load() == 0 {
 			os.Remove(r.segs[i].path)
@@ -849,12 +867,7 @@ func (r *Recorder) SaveClip(secs float64) (string, error) {
 	for {
 		r.mu.Lock()
 		if r.lastEnd >= end || !r.on || time.Now().After(deadline) {
-			for _, s := range r.segs {
-				if s.end > end-secs+0.05 && s.start < end {
-					s.hold.Add(1)
-					pick = append(pick, s)
-				}
-			}
+			pick = r.pickLocked(end-secs, end)
 			r.mu.Unlock()
 			break
 		}
@@ -864,22 +877,51 @@ func (r *Recorder) SaveClip(secs float64) (string, error) {
 	if len(pick) == 0 {
 		return "", errors.New("The clip buffer was empty.")
 	}
-	release := func() {
+	return writeClip(pick, recName(game), Meta{Game: game, Created: time.Now()})
+}
+
+// pickLocked takes hold of the pieces covering a stretch of the buffer. Call with r.mu held.
+func (r *Recorder) pickLocked(from, to float64) (pick []*segment) {
+	for _, s := range r.segs {
+		if s.end > from+0.05 && s.start < to {
+			s.hold.Add(1)
+			pick = append(pick, s)
+		}
+	}
+	return
+}
+
+var clipNameMu sync.Mutex
+
+// writeClip joins pieces into one file in Clips, then lets go of them.
+func writeClip(pick []*segment, name string, m Meta) (string, error) {
+	defer func() {
 		for _, s := range pick {
 			s.unhold()
 		}
-	}
-	defer release()
-	out := freshPath(clipsDir(), recName(game))
+	}()
 	os.MkdirAll(clipsDir(), 0o755)
+	clipNameMu.Lock()
+	out := freshPath(clipsDir(), name)
 	cmd, in, t, err := joiner(out)
-	if err != nil {
-		return "", err
+	if err == nil {
+		err = feed(in, pick[0].path)
+		for i := 0; i < 100 && err == nil; i++ { // until the file exists, so two clips in one second can't share a name
+			if _, e := os.Stat(out); e == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
-	for _, s := range pick {
-		if err = feed(in, s.path); err != nil {
+	clipNameMu.Unlock()
+	if cmd == nil || cmd.Process == nil {
+		return "", errors.New("The clip couldn't be written.")
+	}
+	for _, s := range pick[1:] {
+		if err != nil {
 			break
 		}
+		err = feed(in, s.path)
 	}
 	in.Close()
 	if e := cmd.Wait(); e != nil || err != nil {
@@ -887,7 +929,7 @@ func (r *Recorder) SaveClip(secs float64) (string, error) {
 		logf("clip failed: %v %v %s", e, err, t.String())
 		return "", errors.New("The clip couldn't be written. Check that the recording drive has space.")
 	}
-	writeMeta(out, Meta{Game: game, Created: time.Now()})
+	writeMeta(out, m)
 	return out, nil
 }
 
@@ -990,6 +1032,7 @@ type RecState struct {
 	Levels    [3]float32 `json:"levels"`
 	AudioErr  [3]string  `json:"audioErr"`
 	Finishing bool       `json:"finishing"`
+	Reacting  bool       `json:"reacting"`
 }
 
 func (r *Recorder) State() RecState {
@@ -1002,6 +1045,7 @@ func (r *Recorder) State() RecState {
 			st.Elapsed = max(0, r.now()-r.sess.first)
 		}
 	}
+	st.Reacting = r.mom != nil
 	if len(r.segs) > 0 {
 		st.Buffered = min(r.lastEnd-r.segs[0].start, float64(cfg().ClipSeconds))
 	}

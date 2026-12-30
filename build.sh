@@ -9,14 +9,16 @@ sed "s/0,2,0,0/0,1,$N,0/;s/PRODUCTVERSION 0,2,0,0/PRODUCTVERSION 0,1,$N,0/;s/\"0
 x86_64-w64-mingw32-windres --preprocessor="$CPP" app.tmp.rc -O coff -o rsrc_windows_amd64.syso
 rm -f app.tmp.rc "$CPP"
 # The video engine and noise filter go inside the exe, so it's one file with nothing else to install.
-grep -q "$(sha256sum engine/hdrcap.exe | cut -c1-64)" update.go || { echo "engine/hdrcap.exe changed: put its new size and checksum in update.go"; exit 1; }
-if [ ! -f pack/engine.zip ] || [ engine/hdrcap.exe -nt pack/engine.zip ]; then
+for F in hdrcap.exe reactions.dll clipnoise.dll; do
+  grep -q "$(sha256sum engine/$F | cut -c1-64)" update.go || { echo "engine/$F changed: put its new size and checksum in update.go"; exit 1; }
+done
+if [ ! -f pack/engine.zip ] || [ engine/hdrcap.exe -nt pack/engine.zip ] || [ engine/reactions.dll -nt pack/engine.zip ]; then
   mkdir -p pack
   T=$(mktemp -d)
   curl -fsSL -o "$T/ff.zip" https://github.com/GyanD/codexffmpeg/releases/download/8.0.1/ffmpeg-8.0.1-essentials_build.zip
   echo "e2aaeaa0fdbc397d4794828086424d4aaa2102cef1fb6874f6ffd29c0b88b673  $T/ff.zip" | sha256sum -c
   unzip -q -j "$T/ff.zip" '*/bin/ffmpeg.exe' -d "$T"
-  (cd engine && zip -q -9 "$T/engine.zip" clipnoise.dll hdrcap.exe)
+  (cd engine && zip -q -9 "$T/engine.zip" clipnoise.dll hdrcap.exe reactions.dll)
   (cd "$T" && zip -q -9 engine.zip ffmpeg.exe)
   mv "$T/engine.zip" pack/engine.zip
 fi

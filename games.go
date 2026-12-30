@@ -87,9 +87,11 @@ func watchGames() {
 			if st.On && pid != cur {
 				rec.Start(false, name, pid, false) // point game audio at it
 			} else if !st.On && c.AutoStart && pid != declined {
-				if err := rec.Start(true, name, pid, c.AutoSession); err == nil {
+				if err := rec.Start(true, name, pid, c.AutoSession && c.React != "only"); err == nil {
 					what := "Clips ready"
-					if c.AutoSession {
+					if c.React == "only" {
+						what = "Listening for reactions"
+					} else if c.AutoSession {
 						what = "Recording " + name
 					}
 					notify(what, false)

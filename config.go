@@ -53,9 +53,13 @@ type Config struct {
 	Look             Look        `json:"look"`
 	AutoUpdateCheck  bool        `json:"autoUpdateCheck"`
 	AutoCopy         bool        `json:"autoCopy"`
-	GameOnly         bool        `json:"gameOnly"`  // pause whenever something else is in front of the game
-	HDRGain          float64     `json:"hdrGain"`   // brightness of HDR games in recordings
-	ExportGPU        bool        `json:"exportGPU"` // make exports with the graphics card when it can
+	GameOnly         bool        `json:"gameOnly"`    // pause whenever something else is in front of the game
+	HDRGain          float64     `json:"hdrGain"`     // brightness of HDR games in recordings
+	ExportGPU        bool        `json:"exportGPU"`   // make exports with the graphics card when it can
+	React            string      `json:"react"`       // off, mark, clip, only (reactions and nothing else)
+	ReactSens        string      `json:"reactSens"`   // low, medium, high
+	ReactBefore      int         `json:"reactBefore"` // seconds kept before and after a reaction
+	ReactAfter       int         `json:"reactAfter"`
 	SetupDone        bool        `json:"setupDone"`
 }
 
@@ -63,7 +67,7 @@ func defaultConfig() Config {
 	home, _ := os.UserHomeDir()
 	return Config{SaveDir: filepath.Join(home, "Videos", appName), ClipSeconds: 30, Res: 1080, FPS: 60, Quality: "standard",
 		Monitor: -1, Cursor: true, MicOn: true, GameGain: 1, OtherGain: 1, MicGain: 1, AutoStart: true, AutoSession: true,
-		Sound: true, Overlay: true, HotClip: "Alt+F8", HotRec: "Alt+F9", HotMark: "Alt+F7", DiscordMB: 10, HotLong: "Alt+Shift+F8", LongSeconds: 120, HotMute: "Alt+F6", MicNoise: "high", AutoUpdateCheck: true, GameOnly: true, HDRGain: 1, ExportGPU: true, Look: Look{Preset: "freedom", Custom: []Preset{}},
+		Sound: true, Overlay: true, HotClip: "Alt+F8", HotRec: "Alt+F9", HotMark: "Alt+F7", DiscordMB: 10, HotLong: "Alt+Shift+F8", LongSeconds: 120, HotMute: "Alt+F6", MicNoise: "high", AutoUpdateCheck: true, React: "off", ReactSens: "medium", ReactBefore: 15, ReactAfter: 6, GameOnly: true, HDRGain: 1, ExportGPU: true, Look: Look{Preset: "freedom", Custom: []Preset{}},
 		Games: []GameEntry{}, Ignored: []string{}}
 }
 
@@ -85,6 +89,13 @@ func (c *Config) sanitize() {
 		c.Quality = "standard"
 	}
 	c.GameGain, c.OtherGain, c.MicGain = clampF(c.GameGain, 0, 3), clampF(c.OtherGain, 0, 3), clampF(c.MicGain, 0, 3)
+	if c.React != "mark" && c.React != "clip" && c.React != "only" {
+		c.React = "off"
+	}
+	if c.ReactSens != "low" && c.ReactSens != "high" {
+		c.ReactSens = "medium"
+	}
+	c.ReactBefore, c.ReactAfter = max(3, min(60, c.ReactBefore)), max(2, min(30, c.ReactAfter))
 	c.HDRGain = clampF(c.HDRGain, 0.4, 2.5)
 	c.AudioOffsetMs = max(-1000, min(1000, c.AudioOffsetMs))
 	c.DiscordMB = max(3, min(500, c.DiscordMB))

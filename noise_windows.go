@@ -187,6 +187,7 @@ type micTest struct {
 	raw     []float32
 	peak    float32
 	err     string
+	heard   []string
 }
 
 var mtest micTest
@@ -224,7 +225,11 @@ func (t *micTest) start() error {
 		}
 		a.close()
 		t.mu.Lock()
-		t.running = false
+		raw := t.raw
+		t.mu.Unlock()
+		heard := caught(raw, cfg().ReactSens)
+		t.mu.Lock()
+		t.running, t.heard = false, heard
 		if e := a.errors()[srcMic]; len(t.raw) < rate {
 			t.err = "The microphone didn't send any sound."
 			if e != "" {
@@ -242,7 +247,7 @@ func (t *micTest) state() map[string]any {
 	defer t.mu.Unlock()
 	pk := t.peak
 	t.peak = 0
-	return map[string]any{"running": t.running, "progress": float64(len(t.raw)) / (micTestSecs * rate), "level": pk, "error": t.err, "ready": !t.running && len(t.raw) > 0}
+	return map[string]any{"running": t.running, "progress": float64(len(t.raw)) / (micTestSecs * rate), "level": pk, "error": t.err, "ready": !t.running && len(t.raw) > 0, "heard": t.heard}
 }
 
 // wav replays the test recording through the filter at a chosen strength.

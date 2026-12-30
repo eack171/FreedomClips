@@ -377,6 +377,7 @@ type engineFile struct {
 }
 
 var engineFiles = []engineFile{
+	{"reactions.dll", 7484416, "78a645b1b833f0a69e227b692eb5fd73c35c6d115d03382368d80e263d540972"},
 	{"hdrcap.exe", 90624, "a632a63fee1402dbaf631d1894dd9904ec6ed08dbd1dc0fc46caf24cd3373eef"},
 	{"ffmpeg.exe", 99264000, "5af82a0d4fe2b9eae211b967332ea97edfc51c6b328ca35b827e73eac560dc0d"},
 	{"clipnoise.dll", 21573632, "352a8e0deb68eb2f86e835e5430271b6c6cb6d00b5be63a1cbcd302319f46f63"},

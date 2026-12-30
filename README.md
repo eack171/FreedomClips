@@ -33,6 +33,8 @@ All of them, and both clip lengths, can be changed in Settings.
 ### Recording
 - **Starts with your games.** Finds games from Steam, Epic, GOG, Xbox, EA, Ubisoft and Riot. Add any other program yourself, or leave one out.
 - **Clips, sessions, or both.** Instant clips come from a rolling buffer; sessions record from start to finish.
+- **Three recording modes.** Sessions and clips keeps everything, Clips only keeps what you save with a key, and Reactions only saves by itself when you laugh or yell and throws the rest away.
+- **Catches your reactions.** It can also bookmark laughs and yells in a session, or clip them alongside it. The listening happens on your PC, and it's off until you turn it on.
 - **Only the game.** Pauses when you Alt-Tab, so your desktop, chats and browser stay out of recordings. Can be turned off.
 - **Works with any graphics card.** Uses AMD, NVIDIA or Intel graphics to record and export, and falls back to the processor. It tests each method on your PC and picks the fastest that works.
 - **HDR games** are converted to normal colors, so recordings look right everywhere.
@@ -94,6 +96,7 @@ checked out beside this folder.
 Freedom Clips is [MIT licensed](LICENSE). It also uses, under their own licenses:
 - [FFmpeg](https://ffmpeg.org) 8.0.1 for video (GPL v3), an unmodified [build by Gyan Doshi](https://github.com/GyanD/codexffmpeg/releases/tag/8.0.1), run as a separate program
 - [DeepFilterNet 3](https://github.com/Rikorose/DeepFilterNet) by Hendrik Schröter for noise removal (MIT or Apache 2.0)
+- [YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) by the TensorFlow Authors for recognising laughs and yells (Apache 2.0)
 - [go-webview2](https://github.com/jchv/go-webview2) for the window (MIT)
 
 The pictures above show made-up games, drawn for this page.

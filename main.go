@@ -105,6 +105,7 @@ func main() {
 		}
 	}()
 	go watchGames()
+	go reactor.listen()
 	go trayTicker()
 	if !(len(os.Args) > 1 && os.Args[1] == "--tray") && os.Getenv("FREEDOMCLIPS_TEST") == "" {
 		go openWindow()
